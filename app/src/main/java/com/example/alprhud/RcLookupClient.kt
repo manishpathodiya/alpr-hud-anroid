@@ -1,0 +1,165 @@
+package com.example.alprhud
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+data class RcDetails(
+    val ownerName: String? = null,
+    val model: String? = null,
+    val fuel: String? = null,
+    val statusNote: String = ""
+) {
+    fun toHudLine(): String {
+        val parts = mutableListOf<String>()
+        if (!ownerName.isNullOrBlank()) parts.add("OWNER: $ownerName")
+        if (!model.isNullOrBlank()) parts.add(model)
+        if (!fuel.isNullOrBlank()) parts.add(fuel)
+        return if (parts.isNotEmpty()) parts.joinToString(" | ") else statusNote
+    }
+}
+
+class RcLookupClient {
+    private val executor = Executors.newCachedThreadPool()
+    private val cache = ConcurrentHashMap<String, RcDetails>()
+    private val inFlight = ConcurrentHashMap.newKeySet<String>()
+
+    fun getCached(plate: String): RcDetails? = cache[plate]
+
+    fun clearCache() {
+        cache.clear()
+        inFlight.clear()
+    }
+
+    fun fetchIfNeeded(
+        plate: String,
+        apiUrlTemplate: String,
+        apiKey: String,
+        apiHeaderName: String,
+        usePost: Boolean,
+        onResult: (String, RcDetails) -> Unit
+    ) {
+        if (cache.containsKey(plate) || !inFlight.add(plate)) return
+
+        if (apiUrlTemplate.isBlank()) {
+            val noApi = RcDetails(statusNote = "Owner info: Settings me RC API add karein ya RC dabayein")
+            cache[plate] = noApi
+            inFlight.remove(plate)
+            onResult(plate, noApi)
+            return
+        }
+
+        executor.execute {
+            var conn: HttpURLConnection? = null
+            try {
+                val encoded = URLEncoder.encode(plate, "UTF-8")
+                val finalUrl = if (apiUrlTemplate.contains("{PLATE}")) {
+                    apiUrlTemplate.replace("{PLATE}", encoded)
+                } else if (!usePost) {
+                    val sep = if (apiUrlTemplate.contains("?")) "&" else "?"
+                    "${apiUrlTemplate}${sep}plate=$encoded"
+                } else {
+                    apiUrlTemplate
+                }
+
+                val connection = (URL(finalUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = if (usePost) "POST" else "GET"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    setRequestProperty("Accept", "application/json")
+                    if (apiKey.isNotBlank()) {
+                        val header = apiHeaderName.ifBlank { "x-api-key" }
+                        setRequestProperty(header, apiKey)
+                    }
+                    if (usePost) {
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                        val payload = JSONObject().apply {
+                            put("plate", plate)
+                            put("id_number", plate)
+                            put("rc_number", plate)
+                            put("reg_no", plate)
+                        }.toString()
+                        OutputStreamWriter(outputStream, Charsets.UTF_8).use { writer ->
+                            writer.write(payload)
+                            writer.flush()
+                        }
+                    }
+                }
+                conn = connection
+
+                val code = connection.responseCode
+                val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+
+                if (code in 200..299 && body.isNotBlank()) {
+                    val details = parseFlexibleJson(body)
+                    cache[plate] = details
+                    onResult(plate, details)
+                } else {
+                    val err = RcDetails(statusNote = "RC API Error ($code)")
+                    cache[plate] = err
+                    onResult(plate, err)
+                }
+            } catch (_: Exception) {
+                val err = RcDetails(statusNote = "RC Lookup Failed (Check network/API)")
+                cache[plate] = err
+                onResult(plate, err)
+            } finally {
+                conn?.disconnect()
+                inFlight.remove(plate)
+            }
+        }
+    }
+
+    private fun parseFlexibleJson(raw: String): RcDetails {
+        return try {
+            val root = JSONObject(raw)
+            val owner = findFirstString(
+                root,
+                listOf("owner_name", "ownerName", "registered_owner", "owner", "rc_owner_name", "name")
+            )
+            val model = findFirstString(
+                root,
+                listOf("maker_model", "makerModel", "vehicle_model", "model", "rc_maker_model", "vehicle_class")
+            )
+            val fuel = findFirstString(
+                root,
+                listOf("fuel_type", "fuelType", "fuel", "rc_fuel_desc")
+            )
+            if (owner != null || model != null) {
+                RcDetails(ownerName = owner, model = model, fuel = fuel)
+            } else {
+                RcDetails(statusNote = "RC response mila par owner field nahi mili")
+            }
+        } catch (_: Exception) {
+            RcDetails(statusNote = "Invalid RC API JSON")
+        }
+    }
+
+    private fun findFirstString(obj: JSONObject, targetKeys: List<String>): String? {
+        for (key in targetKeys) {
+            val v = obj.optString(key, "").trim()
+            if (v.isNotEmpty() && !v.equals("null", ignoreCase = true)) return v
+        }
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            when (val child = obj.opt(k)) {
+                is JSONObject -> findFirstString(child, targetKeys)?.let { return it }
+                is JSONArray -> {
+                    for (i in 0 until child.length()) {
+                        val item = child.optJSONObject(i)
+                        if (item != null) findFirstString(item, targetKeys)?.let { return it }
+                    }
+                }
+            }
+        }
+        return null
+    }
+}
