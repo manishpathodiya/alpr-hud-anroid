@@ -13,6 +13,7 @@ data class RcDetails(
     val ownerName: String? = null,
     val model: String? = null,
     val fuel: String? = null,
+    val rcColor: String? = null,
     val statusNote: String = ""
 ) {
     fun toHudLine(): String {
@@ -21,6 +22,14 @@ data class RcDetails(
         if (!model.isNullOrBlank()) parts.add(model)
         if (!fuel.isNullOrBlank()) parts.add(fuel)
         return if (parts.isNotEmpty()) parts.joinToString(" | ") else statusNote
+    }
+
+    fun checkVisualMismatch(detectedColor: String): Boolean {
+        if (rcColor.isNullOrBlank() || detectedColor.isBlank()) return false
+        val rc = rcColor.uppercase()
+        val det = detectedColor.uppercase()
+        if (det == "SILVER/GREY" && (rc.contains("SILVER") || rc.contains("GREY") || rc.contains("GRAY"))) return false
+        return !rc.contains(det) && !det.contains(rc)
     }
 }
 
@@ -47,7 +56,7 @@ class RcLookupClient {
         if (cache.containsKey(plate) || !inFlight.add(plate)) return
 
         if (apiUrlTemplate.isBlank()) {
-            val noApi = RcDetails(statusNote = "Owner info: Settings me RC API add karein ya RC dabayein")
+            val noApi = RcDetails(statusNote = "Owner info: Settings me RC API add karein")
             cache[plate] = noApi
             inFlight.remove(plate)
             onResult(plate, noApi)
@@ -117,6 +126,31 @@ class RcLookupClient {
         }
     }
 
+    fun emitWebhookAsync(webhookUrl: String, jsonPayload: String) {
+        if (webhookUrl.isBlank()) return
+        executor.execute {
+            var conn: HttpURLConnection? = null
+            try {
+                val connection = (URL(webhookUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                }
+                conn = connection
+                OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
+                    writer.write(jsonPayload)
+                    writer.flush()
+                }
+                connection.responseCode
+            } catch (_: Exception) {
+            } finally {
+                conn?.disconnect()
+            }
+        }
+    }
+
     private fun parseFlexibleJson(raw: String): RcDetails {
         return try {
             val root = JSONObject(raw)
@@ -132,8 +166,12 @@ class RcLookupClient {
                 root,
                 listOf("fuel_type", "fuelType", "fuel", "rc_fuel_desc")
             )
+            val color = findFirstString(
+                root,
+                listOf("color", "vehicle_color", "rc_color", "body_color")
+            )
             if (owner != null || model != null) {
-                RcDetails(ownerName = owner, model = model, fuel = fuel)
+                RcDetails(ownerName = owner, model = model, fuel = fuel, rcColor = color)
             } else {
                 RcDetails(statusNote = "RC response mila par owner field nahi mili")
             }
