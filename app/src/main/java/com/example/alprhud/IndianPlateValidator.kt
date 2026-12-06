@@ -48,6 +48,8 @@ object IndianPlateValidator {
         return if (STD_REGEX.matches(fixed)) fixed else null
     }
 
+    fun isBhSeries(plate: String): Boolean = BH_REGEX.matches(plate)
+
     fun getRtoInfo(plate: String): String {
         if (BH_REGEX.matches(plate)) return "BH Series (All-India)"
         if (plate.length < 4) return "India"
