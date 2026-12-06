@@ -5,7 +5,25 @@ import android.graphics.Rect
 import androidx.camera.core.ImageProxy
 
 object VehicleColorDetector {
-    fun detectColor(imageProxy: ImageProxy, rotatedBox: Rect, rotation: Int): String {
+
+    fun detectVehicleColor(imageProxy: ImageProxy, rotatedBox: Rect, rotation: Int): String {
+        return sampleRegionColor(imageProxy, rotatedBox, rotation, isPlate = false)
+    }
+
+    fun detectPlateCategory(imageProxy: ImageProxy, rotatedBox: Rect, rotation: Int, isBh: Boolean): String {
+        if (isBh) return "BH SERIES"
+        val rawColor = sampleRegionColor(imageProxy, rotatedBox, rotation, isPlate = true)
+        return when (rawColor) {
+            "YELLOW" -> "COMMERCIAL"
+            "GREEN" -> "EV / GREEN"
+            "RED" -> "TEMP / TRADE"
+            "BLUE" -> "DIPLOMATIC"
+            "BLACK" -> "RENTAL / DEF"
+            else -> "PRIVATE"
+        }
+    }
+
+    private fun sampleRegionColor(imageProxy: ImageProxy, rotatedBox: Rect, rotation: Int, isPlate: Boolean): String {
         return try {
             val planes = imageProxy.planes
             if (planes.size < 3) return ""
@@ -30,8 +48,9 @@ object VehicleColorDetector {
 
             val cx = rotatedBox.centerX()
             val cy = rotatedBox.centerY()
-            val dx = (rotatedBox.width() / 6).coerceAtLeast(1)
-            val dy = (rotatedBox.height() / 6).coerceAtLeast(1)
+            val div = if (isPlate) 8 else 6
+            val dx = (rotatedBox.width() / div).coerceAtLeast(1)
+            val dy = (rotatedBox.height() / div).coerceAtLeast(1)
 
             for (ox in -1..1) {
                 for (oy in -1..1) {
@@ -62,9 +81,15 @@ object VehicleColorDetector {
                         val u = (uBuf.get(uIdx).toInt() and 0xFF) - 128
                         val v = (vBuf.get(vIdx).toInt() and 0xFF) - 128
 
-                        rSum += (y + 1.370705f * v).toInt().coerceIn(0, 255)
-                        gSum += (y - 0.337633f * u - 0.698001f * v).toInt().coerceIn(0, 255)
-                        bSum += (y + 1.732446f * u).toInt().coerceIn(0, 255)
+                        val r = (y + 1.370705f * v).toInt().coerceIn(0, 255)
+                        val g = (y - 0.337633f * u - 0.698001f * v).toInt().coerceIn(0, 255)
+                        val b = (y + 1.732446f * u).toInt().coerceIn(0, 255)
+
+                        if (isPlate && (r + g + b) < 160) continue
+
+                        rSum += r
+                        gSum += g
+                        bSum += b
                         count++
                     }
                 }
@@ -79,10 +104,10 @@ object VehicleColorDetector {
 
             when {
                 valBr < 0.22f -> "BLACK"
-                sat < 0.18f && valBr > 0.72f -> "WHITE"
-                sat < 0.20f -> "SILVER/GREY"
+                sat < 0.22f && valBr > 0.68f -> "WHITE"
+                sat < 0.22f -> "SILVER/GREY"
                 hue < 18f || hue >= 340f -> "RED"
-                hue < 42f -> "ORANGE/BROWN"
+                hue < 40f -> "ORANGE/BROWN"
                 hue < 68f -> "YELLOW"
                 hue < 165f -> "GREEN"
                 hue < 255f -> "BLUE"
