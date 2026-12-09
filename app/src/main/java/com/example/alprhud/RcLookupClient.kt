@@ -14,7 +14,8 @@ data class RcDetails(
     val model: String? = null,
     val fuel: String? = null,
     val rcColor: String? = null,
-    val statusNote: String = ""
+    val statusNote: String = "",
+    val isSuccess: Boolean = false
 ) {
     fun toHudLine(): String {
         val parts = mutableListOf<String>()
@@ -25,7 +26,7 @@ data class RcDetails(
     }
 
     fun checkVisualMismatch(detectedColor: String): Boolean {
-        if (rcColor.isNullOrBlank() || detectedColor.isBlank()) return false
+        if (!isSuccess || rcColor.isNullOrBlank() || detectedColor.isBlank()) return false
         val rc = rcColor.uppercase()
         val det = detectedColor.uppercase()
         if (det == "SILVER/GREY" && (rc.contains("SILVER") || rc.contains("GREY") || rc.contains("GRAY"))) return false
@@ -36,12 +37,14 @@ data class RcDetails(
 class RcLookupClient {
     private val executor = Executors.newCachedThreadPool()
     private val cache = ConcurrentHashMap<String, RcDetails>()
+    private val lastFailureMs = ConcurrentHashMap<String, Long>()
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
 
     fun getCached(plate: String): RcDetails? = cache[plate]
 
     fun clearCache() {
         cache.clear()
+        lastFailureMs.clear()
         inFlight.clear()
     }
 
@@ -51,78 +54,113 @@ class RcLookupClient {
         apiKey: String,
         apiHeaderName: String,
         usePost: Boolean,
+        forceRefresh: Boolean = false,
         onResult: (String, RcDetails) -> Unit
     ) {
-        if (cache.containsKey(plate) || !inFlight.add(plate)) return
+        if (!forceRefresh) {
+            val existing = cache[plate]
+            if (existing != null && existing.isSuccess) return
+            val prevFail = lastFailureMs[plate] ?: 0L
+            if (System.currentTimeMillis() - prevFail < 10_000L) return
+        }
+
+        if (!inFlight.add(plate)) return
 
         if (apiUrlTemplate.isBlank()) {
-            val noApi = RcDetails(statusNote = "Owner info: Settings me RC API add karein")
-            cache[plate] = noApi
+            val noApi = RcDetails(statusNote = "Owner info: Add RC API URL in Settings", isSuccess = false)
             inFlight.remove(plate)
             onResult(plate, noApi)
             return
         }
 
         executor.execute {
-            var conn: HttpURLConnection? = null
-            try {
-                val encoded = URLEncoder.encode(plate, "UTF-8")
-                val finalUrl = if (apiUrlTemplate.contains("{PLATE}")) {
-                    apiUrlTemplate.replace("{PLATE}", encoded)
-                } else if (!usePost) {
-                    val sep = if (apiUrlTemplate.contains("?")) "&" else "?"
-                    "${apiUrlTemplate}${sep}plate=$encoded"
-                } else {
-                    apiUrlTemplate
-                }
-
-                val connection = (URL(finalUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = if (usePost) "POST" else "GET"
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                    setRequestProperty("Accept", "application/json")
-                    if (apiKey.isNotBlank()) {
-                        val header = apiHeaderName.ifBlank { "x-api-key" }
-                        setRequestProperty(header, apiKey)
-                    }
-                    if (usePost) {
-                        doOutput = true
-                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                        val payload = JSONObject().apply {
-                            put("plate", plate)
-                            put("id_number", plate)
-                            put("rc_number", plate)
-                            put("reg_no", plate)
-                        }.toString()
-                        OutputStreamWriter(outputStream, Charsets.UTF_8).use { writer ->
-                            writer.write(payload)
-                            writer.flush()
-                        }
-                    }
-                }
-                conn = connection
-
-                val code = connection.responseCode
-                val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-                val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
-
-                if (code in 200..299 && body.isNotBlank()) {
-                    val details = parseFlexibleJson(body)
-                    cache[plate] = details
-                    onResult(plate, details)
-                } else {
-                    val err = RcDetails(statusNote = "RC API Error ($code)")
-                    cache[plate] = err
-                    onResult(plate, err)
-                }
-            } catch (_: Exception) {
-                val err = RcDetails(statusNote = "RC Lookup Failed (Check network/API)")
-                cache[plate] = err
-                onResult(plate, err)
-            } finally {
-                conn?.disconnect()
-                inFlight.remove(plate)
+            val details = executeRequestSync(plate, apiUrlTemplate, apiKey, apiHeaderName, usePost)
+            if (details.isSuccess) {
+                cache[plate] = details
+                lastFailureMs.remove(plate)
+            } else {
+                lastFailureMs[plate] = System.currentTimeMillis()
             }
+            inFlight.remove(plate)
+            onResult(plate, details)
+        }
+    }
+
+    fun testConnection(
+        testPlate: String,
+        apiUrlTemplate: String,
+        apiKey: String,
+        apiHeaderName: String,
+        usePost: Boolean,
+        onResult: (RcDetails) -> Unit
+    ) {
+        executor.execute {
+            val details = executeRequestSync(testPlate, apiUrlTemplate, apiKey, apiHeaderName, usePost)
+            onResult(details)
+        }
+    }
+
+    private fun executeRequestSync(
+        plate: String,
+        apiUrlTemplate: String,
+        apiKey: String,
+        apiHeaderName: String,
+        usePost: Boolean
+    ): RcDetails {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encoded = URLEncoder.encode(plate, "UTF-8")
+            val finalUrl = if (apiUrlTemplate.contains("{PLATE}")) {
+                apiUrlTemplate.replace("{PLATE}", encoded)
+            } else if (!usePost) {
+                val sep = if (apiUrlTemplate.contains("?")) "&" else "?"
+                "${apiUrlTemplate}${sep}plate=$encoded"
+            } else {
+                apiUrlTemplate
+            }
+
+            val connection = (URL(finalUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = if (usePost) "POST" else "GET"
+                connectTimeout = 8000
+                readTimeout = 8000
+                instanceFollowRedirects = true
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "ALPR-Tactical-HUD/3.1")
+                if (apiKey.isNotBlank()) {
+                    val header = apiHeaderName.ifBlank { "x-api-key" }
+                    setRequestProperty(header, apiKey)
+                }
+                if (usePost) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    val payload = JSONObject().apply {
+                        put("plate", plate)
+                        put("id_number", plate)
+                        put("rc_number", plate)
+                        put("reg_no", plate)
+                    }.toString()
+                    OutputStreamWriter(outputStream, Charsets.UTF_8).use { writer ->
+                        writer.write(payload)
+                        writer.flush()
+                    }
+                }
+            }
+            conn = connection
+
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+
+            if (code in 200..299 && body.isNotBlank()) {
+                parseFlexibleJson(body)
+            } else {
+                RcDetails(statusNote = "RC API Error ($code)", isSuccess = false)
+            }
+        } catch (e: Exception) {
+            val errKind = e.javaClass.simpleName
+            RcDetails(statusNote = "RC Lookup Failed ($errKind)", isSuccess = false)
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -171,12 +209,18 @@ class RcLookupClient {
                 listOf("color", "vehicle_color", "rc_color", "body_color")
             )
             if (owner != null || model != null) {
-                RcDetails(ownerName = owner, model = model, fuel = fuel, rcColor = color)
+                RcDetails(
+                    ownerName = owner,
+                    model = model,
+                    fuel = fuel,
+                    rcColor = color,
+                    isSuccess = true
+                )
             } else {
-                RcDetails(statusNote = "RC response mila par owner field nahi mili")
+                RcDetails(statusNote = "RC response received without owner field", isSuccess = false)
             }
         } catch (_: Exception) {
-            RcDetails(statusNote = "Invalid RC API JSON")
+            RcDetails(statusNote = "Invalid RC API JSON", isSuccess = false)
         }
     }
 
