@@ -22,6 +22,7 @@ data class DetectedPlate(
     val text: String,
     val plateType: String,
     val rtoInfo: String,
+    val ownerShort: String,
     val distanceMeters: Float,
     val speedKmh: Int,
     val isAlert: Boolean,
@@ -240,7 +241,7 @@ class HudOverlayView(context: Context, attrs: AttributeSet? = null) : View(conte
         val headerTitle = when {
             hasAlert -> "ALERT // $alertBanner"
             lockedTrackId != null || lockedPlateText != null -> "TARGET LOCKED"
-            else -> "ALPR HUD v3.0"
+            else -> "ALPR HUD v3.1"
         }
         canvas.drawText(
             fitText(headerTitle, cyanTextPaint, width - 290f),
@@ -285,14 +286,24 @@ class HudOverlayView(context: Context, attrs: AttributeSet? = null) : View(conte
             val distStr = "~${"%.1f".format(item.distanceMeters)}m"
             val spdStr = if (item.speedKmh > 2) " | ~${item.speedKmh} km/h" else ""
             val line2 = "${item.rtoInfo} | $distStr$spdStr"
+            val hasOwner = item.ownerShort.isNotBlank()
 
-            val badgeW = maxOf(textPaint.measureText(line1), smallTagPaint.measureText(line2)) + 28f
-            val badgeTop = (item.box.top - 92f).coerceAtLeast(116f)
+            val badgeH = if (hasOwner) 120f else 86f
+            val rawBadgeW = maxOf(
+                textPaint.measureText(line1),
+                smallTagPaint.measureText(line2),
+                if (hasOwner) ownerTextPaint.measureText(item.ownerShort) else 0f
+            ) + 28f
+            val badgeW = rawBadgeW.coerceAtMost(width - 16f)
+            val badgeTop = (item.box.top - badgeH - 6f).coerceAtLeast(116f)
             val badgeLeft = item.box.left.coerceIn(8f, (width - badgeW - 8f).coerceAtLeast(8f))
 
-            canvas.drawRect(badgeLeft, badgeTop, badgeLeft + badgeW, badgeTop + 86f, barBgPaint)
-            canvas.drawText(line1, badgeLeft + 12f, badgeTop + 40f, textPaint)
-            canvas.drawText(line2, badgeLeft + 12f, badgeTop + 74f, smallTagPaint)
+            canvas.drawRect(badgeLeft, badgeTop, badgeLeft + badgeW, badgeTop + badgeH, barBgPaint)
+            canvas.drawText(fitText(line1, textPaint, badgeW - 24f), badgeLeft + 12f, badgeTop + 40f, textPaint)
+            canvas.drawText(fitText(line2, smallTagPaint, badgeW - 24f), badgeLeft + 12f, badgeTop + 74f, smallTagPaint)
+            if (hasOwner) {
+                canvas.drawText(fitText(item.ownerShort, ownerTextPaint, badgeW - 24f), badgeLeft + 12f, badgeTop + 108f, ownerTextPaint)
+            }
         }
 
         val panelTop = height - 340f
