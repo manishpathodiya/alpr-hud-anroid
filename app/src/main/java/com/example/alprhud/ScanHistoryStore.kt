@@ -28,13 +28,22 @@ data class ScanRecord(
     val speedKmh: Int,
     val ownerInfo: String,
     val isAlert: Boolean,
+    val alertCategory: String,
+    val junctionName: String,
     val timestampText: String,
     val snapshotPath: String,
     val evidenceHash: String
 )
 
+data class WatchlistEntry(
+    val plate: String,
+    val category: String,
+    val note: String,
+    val addedAtText: String
+)
+
 class ScanHistoryStore(private val context: Context) :
-    SQLiteOpenHelper(context, "alpr_tactical_v3.db", null, 1) {
+    SQLiteOpenHelper(context, "alpr_tactical_v3.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -48,6 +57,8 @@ class ScanHistoryStore(private val context: Context) :
                 speed_kmh INTEGER,
                 owner_info TEXT,
                 is_alert INTEGER,
+                alert_category TEXT,
+                junction_name TEXT,
                 timestamp_ms INTEGER,
                 timestamp_text TEXT,
                 snapshot_path TEXT,
@@ -55,11 +66,37 @@ class ScanHistoryStore(private val context: Context) :
             )
             """.trimIndent()
         )
+        createAuxTables(db)
+    }
+
+    private fun createAuxTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS watchlist_alerts (
+                plate TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                note TEXT,
+                added_at TEXT
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS local_owners (
+                plate TEXT PRIMARY KEY,
+                owner_info TEXT NOT NULL,
+                updated_at INTEGER
+            )
+            """.trimIndent()
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS scans")
-        onCreate(db)
+        if (oldVersion < 2) {
+            try { db.execSQL("ALTER TABLE scans ADD COLUMN alert_category TEXT DEFAULT ''") } catch (_: Exception) {}
+            try { db.execSQL("ALTER TABLE scans ADD COLUMN junction_name TEXT DEFAULT 'Mobile ANPR'") } catch (_: Exception) {}
+            createAuxTables(db)
+        }
     }
 
     @Synchronized
@@ -71,11 +108,13 @@ class ScanHistoryStore(private val context: Context) :
         speedKmh: Int,
         ownerInfo: String,
         isAlert: Boolean,
+        alertCategory: String,
+        junctionName: String,
         snapshotPath: String
     ): ScanRecord {
         val now = System.currentTimeMillis()
         val tsText = SimpleDateFormat("dd MMM HH:mm:ss", Locale.getDefault()).format(Date(now))
-        val hash = sha256("$plate|$rtoInfo|$now|$snapshotPath").take(16).uppercase()
+        val hash = sha256("$plate|$rtoInfo|$junctionName|$now|$snapshotPath").take(16).uppercase()
 
         val values = ContentValues().apply {
             put("plate", plate)
@@ -85,13 +124,18 @@ class ScanHistoryStore(private val context: Context) :
             put("speed_kmh", speedKmh)
             put("owner_info", ownerInfo)
             put("is_alert", if (isAlert) 1 else 0)
+            put("alert_category", alertCategory)
+            put("junction_name", junctionName)
             put("timestamp_ms", now)
             put("timestamp_text", tsText)
             put("snapshot_path", snapshotPath)
             put("evidence_hash", hash)
         }
         val id = writableDatabase.insert("scans", null, values)
-        return ScanRecord(id, plate, plateType, rtoInfo, vehicleColor, speedKmh, ownerInfo, isAlert, tsText, snapshotPath, hash)
+        return ScanRecord(
+            id, plate, plateType, rtoInfo, vehicleColor, speedKmh,
+            ownerInfo, isAlert, alertCategory, junctionName, tsText, snapshotPath, hash
+        )
     }
 
     @Synchronized
@@ -99,6 +143,109 @@ class ScanHistoryStore(private val context: Context) :
         if (ownerInfo.isBlank()) return
         val values = ContentValues().apply { put("owner_info", ownerInfo) }
         writableDatabase.update("scans", values, "plate = ?", arrayOf(plate))
+    }
+
+    @Synchronized
+    fun saveLocalOwner(plate: String, ownerInfo: String) {
+        val cleanPlate = plate.uppercase().replace(Regex("[^A-Z0-9]"), "")
+        if (cleanPlate.isBlank() || ownerInfo.isBlank()) return
+        val values = ContentValues().apply {
+            put("plate", cleanPlate)
+            put("owner_info", ownerInfo.trim())
+            put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("local_owners", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        updateOwnerInfo(cleanPlate, ownerInfo.trim())
+    }
+
+    @Synchronized
+    fun getLocalOwner(plate: String): String? {
+        val cursor = readableDatabase.query(
+            "local_owners",
+            arrayOf("owner_info"),
+            "plate = ?",
+            arrayOf(plate.uppercase()),
+            null, null, null
+        )
+        cursor.use { c ->
+            if (c.moveToFirst()) {
+                return c.getString(0)?.takeIf { it.isNotBlank() }
+            }
+        }
+        return null
+    }
+
+    @Synchronized
+    fun upsertWatchlist(plate: String, category: String, note: String) {
+        val cleanPlate = plate.uppercase().replace(Regex("[^A-Z0-9]"), "")
+        if (cleanPlate.length < 6) return
+        val ts = SimpleDateFormat("dd MMM HH:mm", Locale.getDefault()).format(Date())
+        val values = ContentValues().apply {
+            put("plate", cleanPlate)
+            put("category", category.uppercase())
+            put("note", note.trim())
+            put("added_at", ts)
+        }
+        writableDatabase.insertWithOnConflict("watchlist_alerts", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun removeWatchlist(plate: String) {
+        writableDatabase.delete("watchlist_alerts", "plate = ?", arrayOf(plate.uppercase()))
+    }
+
+    @Synchronized
+    fun getAllWatchlist(): List<WatchlistEntry> {
+        val list = mutableListOf<WatchlistEntry>()
+        val cursor = readableDatabase.query("watchlist_alerts", null, null, null, null, null, "plate ASC")
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    WatchlistEntry(
+                        plate = c.getString(c.getColumnIndexOrThrow("plate")),
+                        category = c.getString(c.getColumnIndexOrThrow("category")) ?: "SUSPICIOUS",
+                        note = c.getString(c.getColumnIndexOrThrow("note")) ?: "",
+                        addedAtText = c.getString(c.getColumnIndexOrThrow("added_at")) ?: ""
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    @Synchronized
+    fun getWatchlistMap(): Map<String, WatchlistEntry> {
+        return getAllWatchlist().associateBy { it.plate }
+    }
+
+    @Synchronized
+    fun getVehicleTimeline(plate: String, limit: Int = 50): List<ScanRecord> {
+        val list = mutableListOf<ScanRecord>()
+        val cursor = readableDatabase.query(
+            "scans",
+            null,
+            "plate = ?",
+            arrayOf(plate.uppercase()),
+            null,
+            null,
+            "id DESC",
+            "$limit"
+        )
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                list.add(readScanCursor(c))
+            }
+        }
+        return list
+    }
+
+    @Synchronized
+    fun getSightingCount(plate: String): Int {
+        val cursor = readableDatabase.rawQuery("SELECT COUNT(*) FROM scans WHERE plate = ?", arrayOf(plate.uppercase()))
+        cursor.use { c ->
+            if (c.moveToFirst()) return c.getInt(0)
+        }
+        return 0
     }
 
     @Synchronized
@@ -112,8 +259,8 @@ class ScanHistoryStore(private val context: Context) :
             readableDatabase.query(
                 "scans",
                 null,
-                "plate LIKE ? OR rto_info LIKE ? OR vehicle_color LIKE ? OR owner_info LIKE ?",
-                arrayOf(like, like, like, like),
+                "plate LIKE ? OR rto_info LIKE ? OR vehicle_color LIKE ? OR owner_info LIKE ? OR junction_name LIKE ? OR alert_category LIKE ?",
+                arrayOf(like, like, like, like, like, like),
                 null,
                 null,
                 "id DESC",
@@ -122,24 +269,30 @@ class ScanHistoryStore(private val context: Context) :
         }
         cursor.use { c ->
             while (c.moveToNext()) {
-                list.add(
-                    ScanRecord(
-                        id = c.getLong(c.getColumnIndexOrThrow("id")),
-                        plate = c.getString(c.getColumnIndexOrThrow("plate")),
-                        plateType = c.getString(c.getColumnIndexOrThrow("plate_type")) ?: "",
-                        rtoInfo = c.getString(c.getColumnIndexOrThrow("rto_info")) ?: "",
-                        vehicleColor = c.getString(c.getColumnIndexOrThrow("vehicle_color")) ?: "",
-                        speedKmh = c.getInt(c.getColumnIndexOrThrow("speed_kmh")),
-                        ownerInfo = c.getString(c.getColumnIndexOrThrow("owner_info")) ?: "",
-                        isAlert = c.getInt(c.getColumnIndexOrThrow("is_alert")) == 1,
-                        timestampText = c.getString(c.getColumnIndexOrThrow("timestamp_text")) ?: "",
-                        snapshotPath = c.getString(c.getColumnIndexOrThrow("snapshot_path")) ?: "",
-                        evidenceHash = c.getString(c.getColumnIndexOrThrow("evidence_hash")) ?: ""
-                    )
-                )
+                list.add(readScanCursor(c))
             }
         }
         return list
+    }
+
+    private fun readScanCursor(c: android.database.Cursor): ScanRecord {
+        val alertCatIdx = c.getColumnIndex("alert_category")
+        val juncIdx = c.getColumnIndex("junction_name")
+        return ScanRecord(
+            id = c.getLong(c.getColumnIndexOrThrow("id")),
+            plate = c.getString(c.getColumnIndexOrThrow("plate")),
+            plateType = c.getString(c.getColumnIndexOrThrow("plate_type")) ?: "",
+            rtoInfo = c.getString(c.getColumnIndexOrThrow("rto_info")) ?: "",
+            vehicleColor = c.getString(c.getColumnIndexOrThrow("vehicle_color")) ?: "",
+            speedKmh = c.getInt(c.getColumnIndexOrThrow("speed_kmh")),
+            ownerInfo = c.getString(c.getColumnIndexOrThrow("owner_info")) ?: "",
+            isAlert = c.getInt(c.getColumnIndexOrThrow("is_alert")) == 1,
+            alertCategory = if (alertCatIdx >= 0) (c.getString(alertCatIdx) ?: "") else "",
+            junctionName = if (juncIdx >= 0) (c.getString(juncIdx) ?: "Mobile ANPR") else "Mobile ANPR",
+            timestampText = c.getString(c.getColumnIndexOrThrow("timestamp_text")) ?: "",
+            snapshotPath = c.getString(c.getColumnIndexOrThrow("snapshot_path")) ?: "",
+            evidenceHash = c.getString(c.getColumnIndexOrThrow("evidence_hash")) ?: ""
+        )
     }
 
     @Synchronized
