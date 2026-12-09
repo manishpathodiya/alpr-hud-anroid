@@ -16,6 +16,11 @@ import android.speech.tts.TextToSpeech
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Size
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
@@ -330,13 +335,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         }
                     }
 
-                    card.setOnClickListener {
-                        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        clipboard.setPrimaryClip(ClipData.newPlainText("Vehicle Plate", rec.plate))
-                        Toast.makeText(this, "${rec.plate} copied! Opening Vahan portal...", Toast.LENGTH_SHORT).show()
-                        val vahanPortal = "https" + "://vahan.parivahan.gov.in/nrservices/faces/user/citizen/citizenlogin.xhtml"
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(vahanPortal)))
-                    }
+                    card.setOnClickListener { openInAppVahanPortal(rec.plate) }
 
                     listContainer.addView(card)
                     listContainer.addView(TextView(this).apply { height = 10 })
@@ -484,7 +483,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         container.addView(etWebhook)
 
         container.addView(TextView(this).apply {
-            text = "App Version: ALPR Tactical HUD v3.1"
+            text = "App Version: ALPR Tactical HUD v3.2"
             textSize = 12f
             setPadding(0, 14, 0, 4)
         })
@@ -514,17 +513,81 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 rcLookupClient.clearCache()
                 Toast.makeText(this, "Settings applied!", Toast.LENGTH_SHORT).show()
             }
-            .setNeutralButton("Vahan Portal") { _, _ ->
-                val plate = lastLockedPlate
+            .setNeutralButton("Vahan Portal") { _, _ -> openInAppVahanPortal(lastLockedPlate) }
+            .show()
+    }
+
+    private fun openInAppVahanPortal(plate: String?) {
+        if (!plate.isNullOrBlank()) {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("Vehicle Plate", plate))
+            Toast.makeText(this, "$plate copied! Paste in Vahan box.", Toast.LENGTH_SHORT).show()
+        }
+
+        val vahanUrl = "https://vahan.parivahan.gov.in/nrservices/faces/user/citizen/citizenlogin.xhtml"
+
+        val rootLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val topInfo = TextView(this).apply {
+            text = if (!plate.isNullOrBlank()) {
+                "Copied Plate: $plate (Long-press search box to Paste)"
+            } else {
+                "Vahan Citizen Portal (In-App View)"
+            }
+            textSize = 12f
+            setTextColor(0xFFFFD166.toInt())
+            setBackgroundColor(0xFF0A1622.toInt())
+            setPadding(24, 16, 24, 16)
+        }
+        rootLayout.addView(topInfo)
+
+        val webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.72f).toInt()
+            )
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.loadWithOverviewMode = true
+            settings.useWideViewPort = true
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean = false
+            }
+            loadUrl(vahanUrl)
+        }
+        rootLayout.addView(webView)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Vahan Portal (In-App)")
+            .setView(rootLayout)
+            .setPositiveButton("Close") { d, _ -> d.dismiss() }
+            .setNeutralButton("Copy Plate") { _, _ ->
                 if (!plate.isNullOrBlank()) {
                     val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     clipboard.setPrimaryClip(ClipData.newPlainText("Vehicle Plate", plate))
                     Toast.makeText(this, "$plate copied!", Toast.LENGTH_SHORT).show()
                 }
-                val vahanPortal = "https" + "://vahan.parivahan.gov.in/nrservices/faces/user/citizen/citizenlogin.xhtml"
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(vahanPortal)))
             }
-            .show()
+            .create()
+
+        dialog.setOnDismissListener {
+            webView.stopLoading()
+            webView.destroy()
+        }
+        dialog.show()
     }
 
     private fun applyCameraExposure(step: Int) {
