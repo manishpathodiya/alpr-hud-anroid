@@ -62,6 +62,7 @@ class ScanHistoryStore(private val context: Context) :
         onCreate(db)
     }
 
+    @Synchronized
     fun insertScan(
         plate: String,
         plateType: String,
@@ -93,11 +94,14 @@ class ScanHistoryStore(private val context: Context) :
         return ScanRecord(id, plate, plateType, rtoInfo, vehicleColor, speedKmh, ownerInfo, isAlert, tsText, snapshotPath, hash)
     }
 
+    @Synchronized
     fun updateOwnerInfo(plate: String, ownerInfo: String) {
+        if (ownerInfo.isBlank()) return
         val values = ContentValues().apply { put("owner_info", ownerInfo) }
         writableDatabase.update("scans", values, "plate = ?", arrayOf(plate))
     }
 
+    @Synchronized
     fun queryScans(searchQuery: String = "", limit: Int = 60): List<ScanRecord> {
         val list = mutableListOf<ScanRecord>()
         val q = searchQuery.trim()
@@ -138,6 +142,7 @@ class ScanHistoryStore(private val context: Context) :
         return list
     }
 
+    @Synchronized
     fun clearAll() {
         writableDatabase.delete("scans", null, null)
         val snapDir = File(context.filesDir, "snapshots")
