@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.graphics.RectF
+import android.location.LocationManager
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.net.Uri
@@ -21,12 +22,14 @@ import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -66,6 +69,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val DEFAULT_RC_API_URL = "https://moose.kmanish86867.workers.dev/rc?plate={PLATE}"
         private const val DEFAULT_RC_API_KEY = "manish-alpr-2026"
         private const val DEFAULT_RC_API_HEADER = "x-api-key"
+        private const val DEFAULT_JUNCTION = "Narmadapuram ANPR"
+        private const val RESIGHT_COOLDOWN_MS = 120_000L
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -93,10 +98,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var currentZoomRatio = 1.0f
 
     private val recentOverlayLogs = mutableListOf<String>()
-    private val sessionPersistedPlates = mutableSetOf<String>()
+    private val lastSavedPlateTime = mutableMapOf<String, Long>()
     private val lastAlertTime = mutableMapOf<String, Long>()
     private val lastSpokenPlateTime = mutableMapOf<String, Long>()
 
+    @Volatile private var watchlistCache: Map<String, WatchlistEntry> = emptyMap()
     @Volatile private var lastLockedPlate: String? = null
     @Volatile private var latestSummaryText: String = "SCANNING VEHICLES & PLATES..."
     @Volatile private var latestOwnerText: String = ""
@@ -129,6 +135,28 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             ?: DEFAULT_RC_API_HEADER
     }
 
+    private fun getCurrentJunctionName(): String {
+        val base = prefs.getString("junction_name", DEFAULT_JUNCTION)?.trim().takeUnless { it.isNullOrBlank() }
+            ?: DEFAULT_JUNCTION
+        val gps = getQuickGpsTag()
+        return if (gps != null) "$base ($gps)" else base
+    }
+
+    private fun getQuickGpsTag(): String? {
+        return try {
+            val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            if (!hasFine && !hasCoarse) return null
+            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val loc = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+                ?: return null
+            "${"%.4f".format(loc.latitude)},${"%.4f".format(loc.longitude)}"
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -144,6 +172,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         historyStore = ScanHistoryStore(this)
+        migrateLegacyWatchlistIfNeeded()
+        refreshWatchlistCache()
+
         cameraExecutor = Executors.newSingleThreadExecutor()
         try {
             toneGenerator = ToneGenerator(AudioManager.STREAM_ALARM, 100)
@@ -151,8 +182,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         tts = TextToSpeech(this, this)
 
         historyStore.queryScans(limit = 4).forEach { rec ->
-            val flag = if (rec.isAlert) "[ALERT] " else ""
-            recentOverlayLogs.add("$flag${rec.plate} | ${rec.rtoInfo}")
+            val flag = if (rec.isAlert) "[${rec.alertCategory.ifBlank { "ALERT" }}] " else ""
+            recentOverlayLogs.add("$flag${rec.plate} @ ${rec.junctionName}")
         }
 
         setupControls()
@@ -164,6 +195,24 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun migrateLegacyWatchlistIfNeeded() {
+        val raw = prefs.getString("watchlist", "") ?: ""
+        if (raw.isNotBlank()) {
+            raw.uppercase()
+                .split(",", "\n", " ")
+                .map { it.replace(Regex("[^A-Z0-9]"), "") }
+                .filter { it.length >= 6 }
+                .forEach { plate ->
+                    historyStore.upsertWatchlist(plate, "WATCHLIST", "Migrated alert")
+                }
+            prefs.edit().remove("watchlist").apply()
+        }
+    }
+
+    private fun refreshWatchlistCache() {
+        watchlistCache = historyStore.getWatchlistMap()
+    }
+
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             tts?.language = Locale("en", "IN")
@@ -173,6 +222,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun setupControls() {
         binding.hudOverlay.setRoiVisible(prefs.getBoolean("roi_enabled", true))
+        binding.hudOverlay.setJunctionLabel(
+            prefs.getString("junction_name", DEFAULT_JUNCTION)?.ifBlank { DEFAULT_JUNCTION } ?: DEFAULT_JUNCTION
+        )
 
         binding.hudOverlay.onTargetTapped = { trackId, plateText ->
             lockedTargetPlate = plateText
@@ -184,15 +236,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
 
-        binding.btnMirror.setOnClickListener {
-            isHudMirrored = !isHudMirrored
-            binding.hudOverlay.setMirrorMode(isHudMirrored)
-            binding.btnMirror.text = if (isHudMirrored) "MIRROR" else "HUD"
-            Toast.makeText(
-                this,
-                if (isHudMirrored) "Windshield Mirror Mode ON" else "Normal HUD Mode",
-                Toast.LENGTH_SHORT
-            ).show()
+        binding.btnAlerts.setOnClickListener {
+            showWatchlistAlertManagerDialog()
         }
 
         binding.btnHistory.setOnClickListener {
@@ -212,13 +257,27 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             showSettingsDialog()
         }
 
-        binding.btnZoomIn.setOnClickListener {
-            adjustZoom(0.5f)
+        binding.btnVahanQuick.setOnClickListener {
+            openInAppVahanPortal(lastLockedPlate)
         }
 
-        binding.btnZoomOut.setOnClickListener {
-            adjustZoom(-0.5f)
+        binding.btnSmsQuick.setOnClickListener {
+            openOfficialVahanSms(lastLockedPlate)
         }
+
+        binding.btnMirror.setOnClickListener {
+            isHudMirrored = !isHudMirrored
+            binding.hudOverlay.setMirrorMode(isHudMirrored)
+            binding.btnMirror.text = if (isHudMirrored) "MIRROR" else "HUD"
+            Toast.makeText(
+                this,
+                if (isHudMirrored) "Windshield Mirror Mode ON" else "Normal HUD Mode",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        binding.btnZoomIn.setOnClickListener { adjustZoom(0.5f) }
+        binding.btnZoomOut.setOnClickListener { adjustZoom(-0.5f) }
     }
 
     private fun adjustZoom(delta: Float) {
@@ -230,13 +289,244 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         binding.tvZoomLabel.text = "${"%.1f".format(newZoom)}x"
     }
 
-    private fun getWatchlistSet(): Set<String> {
-        val raw = prefs.getString("watchlist", "") ?: ""
-        return raw.uppercase()
-            .split(",", "\n", " ")
-            .map { it.replace(Regex("[^A-Z0-9]"), "") }
-            .filter { it.length >= 6 }
-            .toSet()
+    private fun openOfficialVahanSms(plate: String?) {
+        if (plate.isNullOrBlank()) {
+            Toast.makeText(this, "Scan a vehicle plate first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val smsIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:7738299899")).apply {
+            putExtra("sms_body", "VAHAN $plate")
+        }
+        try {
+            startActivity(smsIntent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "SMS app not found.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showWatchlistAlertManagerDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 20, 32, 16)
+        }
+
+        val etPlate = EditText(this).apply {
+            hint = "Vehicle Number (e.g. MP05AB1234)"
+            setText(lastLockedPlate ?: "")
+        }
+        container.addView(etPlate)
+
+        val categories = arrayOf("STOLEN", "SUSPICIOUS", "WANTED")
+        val spCategory = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, categories)
+        }
+        container.addView(spCategory)
+
+        val etNote = EditText(this).apply {
+            hint = "Alert note / FIR / reason (optional)"
+        }
+        container.addView(etNote)
+
+        val listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 14, 0, 8)
+        }
+
+        lateinit var renderAlerts: () -> Unit
+        renderAlerts = {
+            listContainer.removeAllViews()
+            val all = historyStore.getAllWatchlist()
+            if (all.isEmpty()) {
+                listContainer.addView(TextView(this).apply {
+                    text = "No active vehicle alerts."
+                    setPadding(6, 16, 6, 16)
+                })
+            } else {
+                for (entry in all) {
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(16, 12, 16, 12)
+                        setBackgroundColor(0x33FF2E4C)
+                    }
+                    row.addView(TextView(this).apply {
+                        text = "[${entry.category}] ${entry.plate}"
+                        textSize = 14f
+                        setTextColor(0xFFFF4D6D.toInt())
+                    })
+                    if (entry.note.isNotBlank()) {
+                        row.addView(TextView(this).apply {
+                            text = "Note: ${entry.note} (${entry.addedAtText})"
+                            textSize = 12f
+                        })
+                    }
+                    val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    btnRow.addView(Button(this).apply {
+                        text = "Travel History"
+                        textSize = 11f
+                        setOnClickListener { showVehicleTimelineDialog(entry.plate) }
+                    })
+                    btnRow.addView(Button(this).apply {
+                        text = "Remove"
+                        textSize = 11f
+                        setOnClickListener {
+                            historyStore.removeWatchlist(entry.plate)
+                            refreshWatchlistCache()
+                            renderAlerts()
+                        }
+                    })
+                    row.addView(btnRow)
+                    listContainer.addView(row)
+                    listContainer.addView(TextView(this).apply { height = 8 })
+                }
+            }
+        }
+
+        val btnAdd = Button(this).apply {
+            text = "Add Alert Watchlist"
+            setOnClickListener {
+                val p = etPlate.text.toString().uppercase().replace(Regex("[^A-Z0-9]"), "")
+                if (p.length < 6) {
+                    Toast.makeText(this@MainActivity, "Enter a valid vehicle plate.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val cat = spCategory.selectedItem?.toString() ?: "SUSPICIOUS"
+                historyStore.upsertWatchlist(p, cat, etNote.text.toString())
+                refreshWatchlistCache()
+                etPlate.setText("")
+                etNote.setText("")
+                renderAlerts()
+                Toast.makeText(this@MainActivity, "Alert set: [$cat] $p", Toast.LENGTH_SHORT).show()
+            }
+        }
+        container.addView(btnAdd)
+
+        val scroll = ScrollView(this).apply { addView(listContainer) }
+        container.addView(scroll)
+        renderAlerts()
+
+        AlertDialog.Builder(this)
+            .setTitle("Alerts Watchlist (Stolen / Suspicious / Wanted)")
+            .setView(container)
+            .setPositiveButton("Close", null)
+            .show()
+    }
+
+    private fun showVehicleTimelineDialog(plate: String) {
+        val sightings = historyStore.getVehicleTimeline(plate, limit = 50)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 16, 28, 16)
+        }
+
+        val savedOwner = historyStore.getLocalOwner(plate)
+        container.addView(TextView(this).apply {
+            text = "Total Sightings: ${sightings.size}\nRTO: ${IndianPlateValidator.getRtoInfo(plate)}" +
+                if (!savedOwner.isNullOrBlank()) "\nSaved Owner: $savedOwner" else ""
+            textSize = 13f
+            setTextColor(0xFFFFD166.toInt())
+            setPadding(0, 0, 0, 12)
+        })
+
+        val listLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (sightings.isEmpty()) {
+            listLayout.addView(TextView(this).apply {
+                text = "No ANPR movement sightings recorded for $plate yet."
+                setPadding(8, 20, 8, 20)
+            })
+        } else {
+            for ((idx, rec) in sightings.withIndex()) {
+                val item = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(14, 12, 14, 12)
+                    setBackgroundColor(if (rec.isAlert) 0x33FF2E4C else 0x2200E5FF)
+                }
+                val spd = if (rec.speedKmh > 2) " | ~${rec.speedKmh} km/h" else ""
+                item.addView(TextView(this).apply {
+                    text = "#${idx + 1} • ${rec.timestampText} @ ${rec.junctionName}"
+                    textSize = 13f
+                    setTextColor(0xFF00FF88.toInt())
+                })
+                item.addView(TextView(this).apply {
+                    text = "Color: ${rec.vehicleColor.ifBlank { "N/A" }} | Type: ${rec.plateType}$spd\nHash: #${rec.evidenceHash}"
+                    textSize = 11f
+                })
+                if (rec.snapshotPath.isNotBlank() && File(rec.snapshotPath).exists()) {
+                    val bmp = BitmapFactory.decodeFile(rec.snapshotPath)
+                    if (bmp != null) {
+                        item.addView(ImageView(this).apply {
+                            setImageBitmap(bmp)
+                            adjustViewBounds = true
+                            maxHeight = 200
+                            setPadding(0, 6, 0, 4)
+                        })
+                    }
+                }
+                listLayout.addView(item)
+                listLayout.addView(TextView(this).apply { height = 8 })
+            }
+        }
+
+        container.addView(ScrollView(this).apply { addView(listLayout) })
+
+        AlertDialog.Builder(this)
+            .setTitle("Travel History: $plate")
+            .setView(container)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Share Report") { _, _ ->
+                val report = buildString {
+                    appendLine("ANPR TRAVEL HISTORY REPORT: $plate")
+                    appendLine("RTO: ${IndianPlateValidator.getRtoInfo(plate)}")
+                    if (!savedOwner.isNullOrBlank()) appendLine("Owner: $savedOwner")
+                    appendLine("Total Sightings: ${sightings.size}")
+                    appendLine("---")
+                    for (r in sightings) {
+                        appendLine("${r.timestampText} | ${r.junctionName} | ${r.vehicleColor} | ~${r.speedKmh} km/h | #${r.evidenceHash}")
+                    }
+                }
+                val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "ANPR Travel History - $plate")
+                    putExtra(Intent.EXTRA_TEXT, report)
+                }
+                startActivity(Intent.createChooser(share, "Share Vehicle Movement Report"))
+            }
+            .show()
+    }
+
+    private fun showEditLocalOwnerDialog(plate: String, currentOwner: String, onSaved: () -> Unit) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 20, 36, 12)
+        }
+        val etOwner = EditText(this).apply {
+            hint = "e.g. OWNER: RAJESH VERMA | HERO SPLENDOR | PETROL"
+            setText(if (currentOwner.startsWith("RC ") || currentOwner.contains("TEST MODE")) "" else currentOwner)
+        }
+        container.addView(TextView(this).apply {
+            text = "Save verified owner details for $plate. Future camera scans will auto-display this in 0.1s:"
+            textSize = 12f
+            setPadding(0, 0, 0, 10)
+        })
+        container.addView(etOwner)
+
+        AlertDialog.Builder(this)
+            .setTitle("Save Owner Details ($plate)")
+            .setView(container)
+            .setPositiveButton("Save") { _, _ ->
+                val txt = etOwner.text.toString().trim()
+                if (txt.isNotBlank()) {
+                    val formatted = if (txt.uppercase().startsWith("OWNER:")) txt else "OWNER: $txt"
+                    historyStore.saveLocalOwner(plate, formatted)
+                    if (lastLockedPlate == plate) {
+                        latestOwnerText = formatted
+                        binding.hudOverlay.updateOwnerOnly(formatted)
+                    }
+                    Toast.makeText(this, "Saved owner for $plate!", Toast.LENGTH_SHORT).show()
+                    onSaved()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showHistoryVaultDialog() {
@@ -246,7 +536,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         val etSearch = EditText(this).apply {
-            hint = "Search plate, city, colour or owner..."
+            hint = "Search plate, junction, city, alert or owner..."
         }
         container.addView(etSearch)
 
@@ -263,7 +553,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val records = historyStore.queryScans(query, limit = 40)
             if (records.isEmpty()) {
                 listContainer.addView(TextView(this).apply {
-                    text = "No scan records found."
+                    text = "No ANPR scan records found."
                     setPadding(8, 24, 8, 24)
                 })
             } else {
@@ -273,19 +563,22 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         setPadding(16, 14, 16, 14)
                         setBackgroundColor(if (rec.isAlert) 0x33FF2E4C else 0x2200E5FF)
                     }
+                    val alertTag = if (rec.isAlert) "[${rec.alertCategory.ifBlank { "ALERT" }}] " else ""
                     val title = TextView(this).apply {
-                        text = "${if (rec.isAlert) "[ALERT] " else ""}${rec.plate} (${rec.plateType}) • ${rec.vehicleColor}"
+                        text = "$alertTag${rec.plate} (${rec.plateType}) • ${rec.vehicleColor}"
                         textSize = 14f
                         setTextColor(if (rec.isAlert) 0xFFFF4D6D.toInt() else 0xFF00FF88.toInt())
                     }
                     val sub = TextView(this).apply {
                         val spd = if (rec.speedKmh > 2) " | ~${rec.speedKmh} km/h" else ""
-                        text = "${rec.rtoInfo}$spd | ${rec.timestampText}\nID Hash: #${rec.evidenceHash}"
+                        text = "Junction: ${rec.junctionName}\n${rec.rtoInfo}$spd | ${rec.timestampText}\nID Hash: #${rec.evidenceHash}"
                         textSize = 12f
                     }
+                    val localOwner = historyStore.getLocalOwner(rec.plate)
+                    val displayOwner = localOwner ?: rec.ownerInfo
                     val ownerTv = TextView(this).apply {
-                        val hasOwner = rec.ownerInfo.isNotBlank()
-                        text = if (hasOwner) rec.ownerInfo else "OWNER: Not fetched yet (tap Fetch RC below)"
+                        val hasOwner = displayOwner.isNotBlank()
+                        text = if (hasOwner) displayOwner else "OWNER: Tap Vahan or Save Owner below"
                         textSize = 12f
                         setTextColor(if (hasOwner) 0xFFFFD166.toInt() else 0xFFAAAAAA.toInt())
                         setPadding(0, 6, 0, 4)
@@ -294,33 +587,28 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     card.addView(sub)
                     card.addView(ownerTv)
 
-                    if (rec.ownerInfo.isBlank() || rec.ownerInfo.startsWith("RC ")) {
-                        val btnFetch = Button(this).apply {
-                            text = "Fetch RC Details"
-                            textSize = 11f
-                            setOnClickListener {
-                                isEnabled = false
-                                text = "Fetching..."
-                                rcLookupClient.fetchIfNeeded(
-                                    plate = rec.plate,
-                                    apiUrlTemplate = getEffectiveRcApiUrl(),
-                                    apiKey = getEffectiveRcApiKey(),
-                                    apiHeaderName = getEffectiveRcApiHeader(),
-                                    usePost = prefs.getBoolean("rc_api_post", false),
-                                    forceRefresh = true
-                                ) { plate, details ->
-                                    val line = details.toHudLine()
-                                    if (line.isNotBlank()) {
-                                        historyStore.updateOwnerInfo(plate, line)
-                                    }
-                                    runOnUiThread {
-                                        renderList(etSearch.text?.toString() ?: "")
-                                    }
-                                }
+                    val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    val sightingsCount = historyStore.getSightingCount(rec.plate)
+                    actionRow.addView(Button(this).apply {
+                        text = "History ($sightingsCount)"
+                        textSize = 10f
+                        setOnClickListener { showVehicleTimelineDialog(rec.plate) }
+                    })
+                    actionRow.addView(Button(this).apply {
+                        text = "Vahan"
+                        textSize = 10f
+                        setOnClickListener { openInAppVahanPortal(rec.plate) }
+                    })
+                    actionRow.addView(Button(this).apply {
+                        text = "Edit Owner"
+                        textSize = 10f
+                        setOnClickListener {
+                            showEditLocalOwnerDialog(rec.plate, displayOwner) {
+                                renderList(etSearch.text?.toString() ?: "")
                             }
                         }
-                        card.addView(btnFetch)
-                    }
+                    })
+                    card.addView(actionRow)
 
                     if (rec.snapshotPath.isNotBlank() && File(rec.snapshotPath).exists()) {
                         val bmp = BitmapFactory.decodeFile(rec.snapshotPath)
@@ -328,14 +616,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                             val iv = ImageView(this).apply {
                                 setImageBitmap(bmp)
                                 adjustViewBounds = true
-                                maxHeight = 240
+                                maxHeight = 220
                                 setPadding(0, 8, 0, 4)
                             }
                             card.addView(iv)
                         }
                     }
-
-                    card.setOnClickListener { openInAppVahanPortal(rec.plate) }
 
                     listContainer.addView(card)
                     listContainer.addView(TextView(this).apply { height = 10 })
@@ -353,14 +639,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         })
 
         AlertDialog.Builder(this)
-            .setTitle("Evidence Vault & Scanned History")
+            .setTitle("ANPR Evidence Vault & Travel Logs")
             .setView(container)
             .setPositiveButton("Close", null)
             .setNeutralButton("Export CSV") { _, _ -> shareCsvLogs() }
             .setNegativeButton("Clear All") { _, _ ->
                 historyStore.clearAll()
                 recentOverlayLogs.clear()
-                sessionPersistedPlates.clear()
+                lastSavedPlateTime.clear()
                 consensusEngine.clear()
                 rcLookupClient.clearCache()
                 Toast.makeText(this, "History & snapshots cleared.", Toast.LENGTH_SHORT).show()
@@ -383,12 +669,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             })
         }
 
-        addLabel("Watchlist Numbers (comma-separated):")
-        val etWatchlist = EditText(this).apply {
-            hint = "MP05AB1234, MH12DE1433"
-            setText(prefs.getString("watchlist", ""))
+        addLabel("ANPR Junction / Checkpoint Name:")
+        val etJunction = EditText(this).apply {
+            hint = DEFAULT_JUNCTION
+            setText(prefs.getString("junction_name", DEFAULT_JUNCTION))
         }
-        container.addView(etWatchlist)
+        container.addView(etJunction)
 
         addLabel("Night De-Glare Exposure (-2 = Dark/Anti-Glare, 0 = Auto):")
         val seekExposure = SeekBar(this).apply {
@@ -483,7 +769,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         container.addView(etWebhook)
 
         container.addView(TextView(this).apply {
-            text = "App Version: ALPR Tactical HUD v3.2"
+            text = "App Version: ALPR Tactical HUD v3.3"
             textSize = 12f
             setPadding(0, 14, 0, 4)
         })
@@ -495,8 +781,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .setView(scroll)
             .setPositiveButton("Save") { _, _ ->
                 val expIdx = seekExposure.progress
+                val junc = etJunction.text.toString().trim().ifBlank { DEFAULT_JUNCTION }
                 prefs.edit()
-                    .putString("watchlist", etWatchlist.text.toString().trim())
+                    .putString("junction_name", junc)
                     .putInt("exposure_idx", expIdx)
                     .putBoolean("roi_enabled", swRoi.isChecked)
                     .putBoolean("voice_enabled", swVoice.isChecked)
@@ -509,6 +796,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     .apply()
 
                 binding.hudOverlay.setRoiVisible(swRoi.isChecked)
+                binding.hudOverlay.setJunctionLabel(junc)
                 applyCameraExposure(expIdx - 2)
                 rcLookupClient.clearCache()
                 Toast.makeText(this, "Settings applied!", Toast.LENGTH_SHORT).show()
@@ -524,7 +812,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             Toast.makeText(this, "$plate copied! Paste in Vahan box.", Toast.LENGTH_SHORT).show()
         }
 
-        val vahanUrl = "https://vahan.parivahan.gov.in/nrservices/faces/user/citizen/citizenlogin.xhtml"
+        val vahanUrl = "https" + "://vahan.parivahan.gov.in/nrservices/faces/user/citizen/citizenlogin.xhtml"
 
         val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -550,7 +838,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val webView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (resources.displayMetrics.heightPixels * 0.72f).toInt()
+                (resources.displayMetrics.heightPixels * 0.68f).toInt()
             )
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -574,13 +862,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .setTitle("Vahan Portal (In-App)")
             .setView(rootLayout)
             .setPositiveButton("Close") { d, _ -> d.dismiss() }
-            .setNeutralButton("Copy Plate") { _, _ ->
+            .setNeutralButton("Save Owner") { _, _ ->
                 if (!plate.isNullOrBlank()) {
-                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("Vehicle Plate", plate))
-                    Toast.makeText(this, "$plate copied!", Toast.LENGTH_SHORT).show()
+                    showEditLocalOwnerDialog(plate, historyStore.getLocalOwner(plate) ?: "") {}
+                } else {
+                    Toast.makeText(this, "No plate scanned yet.", Toast.LENGTH_SHORT).show()
                 }
             }
+            .setNegativeButton("SMS 7738299899") { _, _ -> openOfficialVahanSms(plate) }
             .create()
 
         dialog.setOnDismissListener {
@@ -599,20 +888,20 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun shareCsvLogs() {
-        val all = historyStore.queryScans(limit = 200)
+        val all = historyStore.queryScans(limit = 300)
         if (all.isEmpty()) {
             Toast.makeText(this, "No plates recorded yet.", Toast.LENGTH_SHORT).show()
             return
         }
         val csvContent = buildString {
-            appendLine("Plate,Type,RTO,Color,Speed_Kmh,Time,Owner,Hash")
+            appendLine("Plate,Type,Junction,RTO,Color,Speed_Kmh,Alert,Time,Owner,Hash")
             for (r in all) {
-                appendLine("${r.plate},${r.plateType},\"${r.rtoInfo}\",${r.vehicleColor},${r.speedKmh},\"${r.timestampText}\",\"${r.ownerInfo}\",${r.evidenceHash}")
+                appendLine("${r.plate},${r.plateType},\"${r.junctionName}\",\"${r.rtoInfo}\",${r.vehicleColor},${r.speedKmh},${r.alertCategory},\"${r.timestampText}\",\"${r.ownerInfo}\",${r.evidenceHash}")
             }
         }
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "ALPR Tactical Evidence Log")
+            putExtra(Intent.EXTRA_SUBJECT, "ALPR Tactical ANPR Evidence Log")
             putExtra(Intent.EXTRA_TEXT, csvContent)
         }
         startActivity(Intent.createChooser(shareIntent, "Share ALPR CSV Log"))
@@ -626,7 +915,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 lastAlertTime[plate] = now
                 if (prefs.getBoolean("beep_enabled", true)) {
                     try {
-                        toneGenerator?.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 380)
+                        toneGenerator?.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 420)
                     } catch (_: Exception) { }
                 }
                 if (ttsReady && prefs.getBoolean("voice_enabled", true)) {
@@ -735,7 +1024,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
 
                 val detectedPlates = mutableListOf<DetectedPlate>()
-                val watchlist = getWatchlistSet()
+                val activeWatchlist = watchlistCache
                 var activeAlertBanner: String? = null
 
                 val apiUrl = getEffectiveRcApiUrl()
@@ -771,16 +1060,24 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                 RectF.intersects(it.box, mappedBox)
                             }?.colorName ?: ""
 
+                            val localOwner = historyStore.getLocalOwner(validPlate)
                             val cachedRc = rcLookupClient.getCached(validPlate)
-                            val isWatchlistHit = validPlate in watchlist
+                            val watchEntry = activeWatchlist[validPlate]
                             val isColorMismatch = cachedRc?.checkVisualMismatch(matchedVehicleColor) == true
                             val isFollowing = metrics.isFollowing
-                            val isAnyAlert = isWatchlistHit || isColorMismatch || isFollowing
+                            val isAnyAlert = watchEntry != null || isColorMismatch || isFollowing
+
+                            val alertCategory = when {
+                                watchEntry != null -> watchEntry.category
+                                isColorMismatch -> "MISMATCH"
+                                isFollowing -> "FOLLOWING"
+                                else -> ""
+                            }
 
                             val alertReason = when {
-                                isWatchlistHit -> "WATCHLIST HIT: $validPlate"
-                                isColorMismatch -> "FAKE PLATE / COLOR MISMATCH!"
-                                isFollowing -> "POSSIBLE FOLLOWING: $validPlate"
+                                watchEntry != null -> "${watchEntry.category}: $validPlate"
+                                isColorMismatch -> "COLOR MISMATCH"
+                                isFollowing -> "FOLLOWING: $validPlate"
                                 else -> ""
                             }
 
@@ -788,7 +1085,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                 activeAlertBanner = alertReason
                                 val spaced = validPlate.toCharArray().joinToString(" ")
                                 val speech = when {
-                                    isWatchlistHit -> "Warning! Watchlist target $spaced detected"
+                                    watchEntry != null -> "Warning! ${watchEntry.category} vehicle $spaced detected"
                                     isColorMismatch -> "Alert! Vehicle colour mismatch for $spaced"
                                     else -> "Caution! Vehicle $spaced following repeatedly"
                                 }
@@ -797,17 +1094,19 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                 triggerAlertFeedback(validPlate, "", isPriority = false)
                             }
 
-                            val ownerShort = cachedRc?.toHudLine() ?: "Fetching RC..."
+                            val resolvedOwnerLine = localOwner
+                                ?: cachedRc?.toHudLine()?.takeIf { it.isNotBlank() }
+
                             detectedPlates.add(
                                 DetectedPlate(
                                     text = validPlate,
                                     plateType = plateType,
                                     rtoInfo = rtoInfo,
-                                    ownerShort = ownerShort,
+                                    ownerShort = resolvedOwnerLine ?: "Fetching RC...",
                                     distanceMeters = metrics.distanceMeters,
                                     speedKmh = metrics.speedKmh,
                                     isAlert = isAnyAlert,
-                                    alertReason = alertReason,
+                                    alertReason = alertCategory,
                                     box = mappedBox
                                 )
                             )
@@ -817,26 +1116,30 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                 val spdPart = if (metrics.speedKmh > 2) " | ~${metrics.speedKmh}km/h" else ""
                                 val colPart = if (matchedVehicleColor.isNotBlank()) " | $matchedVehicleColor" else ""
                                 latestSummaryText = "$validPlate [$plateType]$colPart$spdPart"
-                                latestOwnerText = cachedRc?.toHudLine()?.takeIf { it.isNotBlank() }
+                                latestOwnerText = resolvedOwnerLine
                                     ?: "Fetching owner details for $validPlate..."
                             }
 
-                            if (sessionPersistedPlates.add(validPlate)) {
+                            val prevSaved = lastSavedPlateTime[validPlate] ?: 0L
+                            if (nowMs - prevSaved >= RESIGHT_COOLDOWN_MS) {
+                                lastSavedPlateTime[validPlate] = nowMs
+                                val junction = getCurrentJunctionName()
                                 val ts = timeFormatter.format(Date())
-                                val flag = if (isAnyAlert) "[ALERT] " else ""
-                                recentOverlayLogs.add(0, "$flag$validPlate ($plateType) | $rtoInfo [$ts]")
+                                val flag = if (isAnyAlert) "[$alertCategory] " else ""
+                                recentOverlayLogs.add(0, "$flag$validPlate @ $junction [$ts]")
                                 if (recentOverlayLogs.size > 20) recentOverlayLogs.removeAt(recentOverlayLogs.lastIndex)
 
                                 val snapPath = historyStore.saveSnapshotFromProxy(imageProxy, validPlate, rotation)
-                                val ownerStr = cachedRc?.toHudLine() ?: ""
                                 val savedRec = historyStore.insertScan(
                                     plate = validPlate,
                                     plateType = plateType,
                                     rtoInfo = rtoInfo,
                                     vehicleColor = matchedVehicleColor,
                                     speedKmh = metrics.speedKmh,
-                                    ownerInfo = ownerStr,
+                                    ownerInfo = resolvedOwnerLine ?: "",
                                     isAlert = isAnyAlert,
+                                    alertCategory = alertCategory,
+                                    junctionName = junction,
                                     snapshotPath = snapPath
                                 )
 
@@ -844,12 +1147,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                     val payload = JSONObject().apply {
                                         put("plate", validPlate)
                                         put("plate_type", plateType)
+                                        put("junction", junction)
                                         put("rto", rtoInfo)
                                         put("color", matchedVehicleColor)
                                         put("speed_kmh", metrics.speedKmh)
                                         put("distance_m", metrics.distanceMeters)
                                         put("alert", isAnyAlert)
-                                        put("alert_reason", alertReason)
+                                        put("alert_category", alertCategory)
                                         put("hash", savedRec.evidenceHash)
                                         put("timestamp", nowMs)
                                     }.toString()
@@ -857,15 +1161,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                 }
                             }
 
-                            if (cachedRc == null || !cachedRc.isSuccess) {
+                            if (localOwner == null && (cachedRc == null || !cachedRc.isSuccess)) {
                                 rcLookupClient.fetchIfNeeded(validPlate, apiUrl, apiKey, apiHeader, usePost) { p, details ->
                                     val line = details.toHudLine()
-                                    if (line.isNotBlank()) {
+                                    if (line.isNotBlank() && historyStore.getLocalOwner(p) == null) {
                                         historyStore.updateOwnerInfo(p, line)
-                                    }
-                                    if (p == lastLockedPlate || lastLockedPlate == null) {
-                                        latestOwnerText = line
-                                        runOnUiThread { binding.hudOverlay.updateOwnerOnly(line) }
+                                        if (p == lastLockedPlate || lastLockedPlate == null) {
+                                            latestOwnerText = line
+                                            runOnUiThread { binding.hudOverlay.updateOwnerOnly(line) }
+                                        }
                                     }
                                 }
                             }
