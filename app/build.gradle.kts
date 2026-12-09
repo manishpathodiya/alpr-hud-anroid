@@ -9,10 +9,10 @@ android {
 
     defaultConfig {
         applicationId = "com.example.alprhud"
-        minSdk = 26
+        minSdk = 24
         targetSdk = 35
-        versionCode = 5
-        versionName = "3.2"
+        versionCode = 6
+        versionName = "3.3"
     }
 
     buildFeatures {
