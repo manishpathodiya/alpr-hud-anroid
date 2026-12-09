@@ -16,6 +16,7 @@ import android.speech.tts.TextToSpeech
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Size
+import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -55,6 +56,12 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
+
+    companion object {
+        private const val DEFAULT_RC_API_URL = "https://moose.kmanish86867.workers.dev/rc?plate={PLATE}"
+        private const val DEFAULT_RC_API_KEY = "manish-alpr-2026"
+        private const val DEFAULT_RC_API_HEADER = "x-api-key"
+    }
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var cameraExecutor: ExecutorService
@@ -97,15 +104,39 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val cameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) startCamera() else {
-                Toast.makeText(this, "Camera permission zaroori hai.", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Camera permission is required.", Toast.LENGTH_LONG).show()
                 finish()
             }
         }
+
+    private fun getEffectiveRcApiUrl(): String {
+        return prefs.getString("rc_api_url", "")?.trim().takeUnless { it.isNullOrBlank() }
+            ?: DEFAULT_RC_API_URL
+    }
+
+    private fun getEffectiveRcApiKey(): String {
+        return prefs.getString("rc_api_key", "")?.trim().takeUnless { it.isNullOrBlank() }
+            ?: DEFAULT_RC_API_KEY
+    }
+
+    private fun getEffectiveRcApiHeader(): String {
+        return prefs.getString("rc_api_header", "")?.trim().takeUnless { it.isNullOrBlank() }
+            ?: DEFAULT_RC_API_HEADER
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        if (prefs.getString("rc_api_url", "").isNullOrBlank()) {
+            prefs.edit()
+                .putString("rc_api_url", DEFAULT_RC_API_URL)
+                .putString("rc_api_key", DEFAULT_RC_API_KEY)
+                .putString("rc_api_header", DEFAULT_RC_API_HEADER)
+                .putBoolean("rc_api_post", false)
+                .apply()
+        }
 
         historyStore = ScanHistoryStore(this)
         cameraExecutor = Executors.newSingleThreadExecutor()
@@ -221,59 +252,95 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val scroll = ScrollView(this).apply { addView(listContainer) }
         container.addView(scroll)
 
-        fun renderList(query: String) {
+        lateinit var renderList: (String) -> Unit
+        renderList = { query ->
             listContainer.removeAllViews()
             val records = historyStore.queryScans(query, limit = 40)
             if (records.isEmpty()) {
                 listContainer.addView(TextView(this).apply {
-                    text = "Koi record nahi mila."
+                    text = "No scan records found."
                     setPadding(8, 24, 8, 24)
                 })
-                return
-            }
-            for (rec in records) {
-                val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(16, 14, 16, 14)
-                    setBackgroundColor(if (rec.isAlert) 0x33FF2E4C else 0x2200E5FF)
-                }
-                val title = TextView(this).apply {
-                    text = "${if (rec.isAlert) "[ALERT] " else ""}${rec.plate} (${rec.plateType}) • ${rec.vehicleColor}"
-                    textSize = 14f
-                    setTextColor(if (rec.isAlert) 0xFFFF4D6D.toInt() else 0xFF00FF88.toInt())
-                }
-                val sub = TextView(this).apply {
-                    val spd = if (rec.speedKmh > 2) " | ~${rec.speedKmh} km/h" else ""
-                    text = "${rec.rtoInfo}$spd | ${rec.timestampText}\nID Hash: #${rec.evidenceHash}" +
-                        if (rec.ownerInfo.isNotBlank()) "\n${rec.ownerInfo}" else ""
-                    textSize = 12f
-                }
-                card.addView(title)
-                card.addView(sub)
-
-                if (rec.snapshotPath.isNotBlank() && File(rec.snapshotPath).exists()) {
-                    val bmp = BitmapFactory.decodeFile(rec.snapshotPath)
-                    if (bmp != null) {
-                        val iv = ImageView(this).apply {
-                            setImageBitmap(bmp)
-                            adjustViewBounds = true
-                            maxHeight = 240
-                            setPadding(0, 8, 0, 4)
-                        }
-                        card.addView(iv)
+            } else {
+                for (rec in records) {
+                    val card = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(16, 14, 16, 14)
+                        setBackgroundColor(if (rec.isAlert) 0x33FF2E4C else 0x2200E5FF)
                     }
-                }
+                    val title = TextView(this).apply {
+                        text = "${if (rec.isAlert) "[ALERT] " else ""}${rec.plate} (${rec.plateType}) • ${rec.vehicleColor}"
+                        textSize = 14f
+                        setTextColor(if (rec.isAlert) 0xFFFF4D6D.toInt() else 0xFF00FF88.toInt())
+                    }
+                    val sub = TextView(this).apply {
+                        val spd = if (rec.speedKmh > 2) " | ~${rec.speedKmh} km/h" else ""
+                        text = "${rec.rtoInfo}$spd | ${rec.timestampText}\nID Hash: #${rec.evidenceHash}"
+                        textSize = 12f
+                    }
+                    val ownerTv = TextView(this).apply {
+                        val hasOwner = rec.ownerInfo.isNotBlank()
+                        text = if (hasOwner) rec.ownerInfo else "OWNER: Not fetched yet (tap Fetch RC below)"
+                        textSize = 12f
+                        setTextColor(if (hasOwner) 0xFFFFD166.toInt() else 0xFFAAAAAA.toInt())
+                        setPadding(0, 6, 0, 4)
+                    }
+                    card.addView(title)
+                    card.addView(sub)
+                    card.addView(ownerTv)
 
-                card.setOnClickListener {
-                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("Vehicle Plate", rec.plate))
-                    Toast.makeText(this, "${rec.plate} copied! Vahan portal khul raha hai...", Toast.LENGTH_SHORT).show()
-                    val vahanPortal = "https" + "://vahan.parivahan.gov.in/nrservices/faces/user/citizen/citizenlogin.xhtml"
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(vahanPortal)))
-                }
+                    if (rec.ownerInfo.isBlank() || rec.ownerInfo.startsWith("RC ")) {
+                        val btnFetch = Button(this).apply {
+                            text = "Fetch RC Details"
+                            textSize = 11f
+                            setOnClickListener {
+                                isEnabled = false
+                                text = "Fetching..."
+                                rcLookupClient.fetchIfNeeded(
+                                    plate = rec.plate,
+                                    apiUrlTemplate = getEffectiveRcApiUrl(),
+                                    apiKey = getEffectiveRcApiKey(),
+                                    apiHeaderName = getEffectiveRcApiHeader(),
+                                    usePost = prefs.getBoolean("rc_api_post", false),
+                                    forceRefresh = true
+                                ) { plate, details ->
+                                    val line = details.toHudLine()
+                                    if (line.isNotBlank()) {
+                                        historyStore.updateOwnerInfo(plate, line)
+                                    }
+                                    runOnUiThread {
+                                        renderList(etSearch.text?.toString() ?: "")
+                                    }
+                                }
+                            }
+                        }
+                        card.addView(btnFetch)
+                    }
 
-                listContainer.addView(card)
-                listContainer.addView(TextView(this).apply { height = 10 })
+                    if (rec.snapshotPath.isNotBlank() && File(rec.snapshotPath).exists()) {
+                        val bmp = BitmapFactory.decodeFile(rec.snapshotPath)
+                        if (bmp != null) {
+                            val iv = ImageView(this).apply {
+                                setImageBitmap(bmp)
+                                adjustViewBounds = true
+                                maxHeight = 240
+                                setPadding(0, 8, 0, 4)
+                            }
+                            card.addView(iv)
+                        }
+                    }
+
+                    card.setOnClickListener {
+                        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("Vehicle Plate", rec.plate))
+                        Toast.makeText(this, "${rec.plate} copied! Opening Vahan portal...", Toast.LENGTH_SHORT).show()
+                        val vahanPortal = "https" + "://vahan.parivahan.gov.in/nrservices/faces/user/citizen/citizenlogin.xhtml"
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(vahanPortal)))
+                    }
+
+                    listContainer.addView(card)
+                    listContainer.addView(TextView(this).apply { height = 10 })
+                }
             }
         }
 
@@ -317,7 +384,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             })
         }
 
-        addLabel("Watchlist Numbers (comma se alag karein):")
+        addLabel("Watchlist Numbers (comma-separated):")
         val etWatchlist = EditText(this).apply {
             hint = "MP05AB1234, MH12DE1433"
             setText(prefs.getString("watchlist", ""))
@@ -352,24 +419,24 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         container.addView(swBeep)
 
-        addLabel("Owner / RC API URL (Optional - use {PLATE}):")
+        addLabel("Owner / RC API URL (use {PLATE} placeholder):")
         val etApiUrl = EditText(this).apply {
-            hint = "Enter RC API endpoint URL"
-            setText(prefs.getString("rc_api_url", ""))
+            hint = DEFAULT_RC_API_URL
+            setText(getEffectiveRcApiUrl())
         }
         container.addView(etApiUrl)
 
-        addLabel("RC API Key (Optional):")
+        addLabel("RC API Key:")
         val etApiKey = EditText(this).apply {
             hint = "Your API Key"
-            setText(prefs.getString("rc_api_key", ""))
+            setText(getEffectiveRcApiKey())
         }
         container.addView(etApiKey)
 
         addLabel("API Header Name (Default: x-api-key):")
         val etApiHeader = EditText(this).apply {
             hint = "x-api-key"
-            setText(prefs.getString("rc_api_header", "x-api-key"))
+            setText(getEffectiveRcApiHeader())
         }
         container.addView(etApiHeader)
 
@@ -380,6 +447,35 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         container.addView(swPost)
 
+        val tvTestResult = TextView(this).apply {
+            text = ""
+            textSize = 12f
+            setTextColor(0xFFFFD166.toInt())
+            setPadding(0, 6, 0, 6)
+        }
+
+        val btnTestApi = Button(this).apply {
+            text = "Test RC API Connection (MP05AB1234)"
+            setOnClickListener {
+                val url = etApiUrl.text.toString().trim()
+                val key = etApiKey.text.toString().trim()
+                val header = etApiHeader.text.toString().trim().ifBlank { "x-api-key" }
+                val usePost = swPost.isChecked
+                tvTestResult.text = "Testing connection..."
+                rcLookupClient.testConnection("MP05AB1234", url, key, header, usePost) { details ->
+                    runOnUiThread {
+                        tvTestResult.text = if (details.isSuccess) {
+                            "OK: ${details.toHudLine()}"
+                        } else {
+                            "FAILED: ${details.toHudLine()}"
+                        }
+                    }
+                }
+            }
+        }
+        container.addView(btnTestApi)
+        container.addView(tvTestResult)
+
         addLabel("Alert Webhook URL (Optional - Telegram/n8n/Server):")
         val etWebhook = EditText(this).apply {
             hint = "Enter Webhook POST URL"
@@ -388,7 +484,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         container.addView(etWebhook)
 
         container.addView(TextView(this).apply {
-            text = "App Version: ALPR Tactical HUD v3.0"
+            text = "App Version: ALPR Tactical HUD v3.1"
             textSize = 12f
             setPadding(0, 14, 0, 4)
         })
@@ -406,9 +502,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     .putBoolean("roi_enabled", swRoi.isChecked)
                     .putBoolean("voice_enabled", swVoice.isChecked)
                     .putBoolean("beep_enabled", swBeep.isChecked)
-                    .putString("rc_api_url", etApiUrl.text.toString().trim())
-                    .putString("rc_api_key", etApiKey.text.toString().trim())
-                    .putString("rc_api_header", etApiHeader.text.toString().trim().ifBlank { "x-api-key" })
+                    .putString("rc_api_url", etApiUrl.text.toString().trim().ifBlank { DEFAULT_RC_API_URL })
+                    .putString("rc_api_key", etApiKey.text.toString().trim().ifBlank { DEFAULT_RC_API_KEY })
+                    .putString("rc_api_header", etApiHeader.text.toString().trim().ifBlank { DEFAULT_RC_API_HEADER })
                     .putBoolean("rc_api_post", swPost.isChecked)
                     .putString("webhook_url", etWebhook.text.toString().trim())
                     .apply()
@@ -442,7 +538,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun shareCsvLogs() {
         val all = historyStore.queryScans(limit = 200)
         if (all.isEmpty()) {
-            Toast.makeText(this, "Abhi koi plate record nahi hui hai.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "No plates recorded yet.", Toast.LENGTH_SHORT).show()
             return
         }
         val csvContent = buildString {
@@ -579,9 +675,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val watchlist = getWatchlistSet()
                 var activeAlertBanner: String? = null
 
-                val apiUrl = prefs.getString("rc_api_url", "") ?: ""
-                val apiKey = prefs.getString("rc_api_key", "") ?: ""
-                val apiHeader = prefs.getString("rc_api_header", "x-api-key") ?: "x-api-key"
+                val apiUrl = getEffectiveRcApiUrl()
+                val apiKey = getEffectiveRcApiKey()
+                val apiHeader = getEffectiveRcApiHeader()
                 val usePost = prefs.getBoolean("rc_api_post", false)
                 val webhookUrl = prefs.getString("webhook_url", "") ?: ""
 
@@ -613,19 +709,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                             }?.colorName ?: ""
 
                             val cachedRc = rcLookupClient.getCached(validPlate)
-                            if (cachedRc == null) {
-                                rcLookupClient.fetchIfNeeded(validPlate, apiUrl, apiKey, apiHeader, usePost) { p, details ->
-                                    val line = details.toHudLine()
-                                    if (line.isNotBlank()) {
-                                        historyStore.updateOwnerInfo(p, line)
-                                    }
-                                    if (p == lastLockedPlate) {
-                                        latestOwnerText = line
-                                        runOnUiThread { binding.hudOverlay.updateOwnerOnly(line) }
-                                    }
-                                }
-                            }
-
                             val isWatchlistHit = validPlate in watchlist
                             val isColorMismatch = cachedRc?.checkVisualMismatch(matchedVehicleColor) == true
                             val isFollowing = metrics.isFollowing
@@ -651,11 +734,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                 triggerAlertFeedback(validPlate, "", isPriority = false)
                             }
 
+                            val ownerShort = cachedRc?.toHudLine() ?: "Fetching RC..."
                             detectedPlates.add(
                                 DetectedPlate(
                                     text = validPlate,
                                     plateType = plateType,
                                     rtoInfo = rtoInfo,
+                                    ownerShort = ownerShort,
                                     distanceMeters = metrics.distanceMeters,
                                     speedKmh = metrics.speedKmh,
                                     isAlert = isAnyAlert,
@@ -669,10 +754,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                 val spdPart = if (metrics.speedKmh > 2) " | ~${metrics.speedKmh}km/h" else ""
                                 val colPart = if (matchedVehicleColor.isNotBlank()) " | $matchedVehicleColor" else ""
                                 latestSummaryText = "$validPlate [$plateType]$colPart$spdPart"
-                                val ownerLine = cachedRc?.toHudLine()
-                                if (!ownerLine.isNullOrBlank()) {
-                                    latestOwnerText = ownerLine
-                                }
+                                latestOwnerText = cachedRc?.toHudLine()?.takeIf { it.isNotBlank() }
+                                    ?: "Fetching owner details for $validPlate..."
                             }
 
                             if (sessionPersistedPlates.add(validPlate)) {
@@ -708,6 +791,19 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                                         put("timestamp", nowMs)
                                     }.toString()
                                     rcLookupClient.emitWebhookAsync(webhookUrl, payload)
+                                }
+                            }
+
+                            if (cachedRc == null || !cachedRc.isSuccess) {
+                                rcLookupClient.fetchIfNeeded(validPlate, apiUrl, apiKey, apiHeader, usePost) { p, details ->
+                                    val line = details.toHudLine()
+                                    if (line.isNotBlank()) {
+                                        historyStore.updateOwnerInfo(p, line)
+                                    }
+                                    if (p == lastLockedPlate || lastLockedPlate == null) {
+                                        latestOwnerText = line
+                                        runOnUiThread { binding.hudOverlay.updateOwnerOnly(line) }
+                                    }
                                 }
                             }
                         }
