@@ -15,6 +15,7 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <!-- Top-Right Tactical Controls -->
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
@@ -24,16 +25,16 @@
         android:orientation="horizontal">
 
         <Button
-            android:id="@+id/btnMirror"
+            android:id="@+id/btnAlerts"
             android:layout_width="wrap_content"
             android:layout_height="38dp"
             android:layout_marginEnd="6dp"
-            android:backgroundTint="#CC0A1622"
+            android:backgroundTint="#CC2A0B14"
             android:minWidth="0dp"
             android:paddingStart="10dp"
             android:paddingEnd="10dp"
-            android:text="HUD"
-            android:textColor="#FFD166"
+            android:text="ALERT"
+            android:textColor="#FF4D6D"
             android:textSize="11sp" />
 
         <Button
@@ -75,6 +76,7 @@
             android:textSize="15sp" />
     </LinearLayout>
 
+    <!-- Left-Edge Zoom Controls -->
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
@@ -118,6 +120,56 @@
             android:text="-"
             android:textColor="#00E5FF"
             android:textSize="14sp" />
+    </LinearLayout>
+
+    <!-- Right-Edge Quick VAHAN / SMS / Mirror Controls -->
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center_vertical|end"
+        android:layout_marginEnd="8dp"
+        android:background="#880A1622"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:padding="6dp">
+
+        <Button
+            android:id="@+id/btnVahanQuick"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:backgroundTint="#CC102233"
+            android:minWidth="0dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:text="VAHAN"
+            android:textColor="#FFD166"
+            android:textSize="10sp" />
+
+        <Button
+            android:id="@+id/btnSmsQuick"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginTop="4dp"
+            android:backgroundTint="#CC102233"
+            android:minWidth="0dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:text="SMS"
+            android:textColor="#00FF88"
+            android:textSize="10sp" />
+
+        <Button
+            android:id="@+id/btnMirror"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginTop="4dp"
+            android:backgroundTint="#CC102233"
+            android:minWidth="0dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:text="HUD"
+            android:textColor="#00E5FF"
+            android:textSize="10sp" />
     </LinearLayout>
 
 </FrameLayout>
