@@ -36,6 +36,7 @@ class HudOverlayView(context: Context, attrs: AttributeSet? = null) : View(conte
     private var recentLogs: List<String> = emptyList()
     private var activeSummary: String = "SCANNING VEHICLES & PLATES..."
     private var activeOwnerInfo: String = ""
+    private var junctionBanner: String = "ANPR UNIT"
     private var fpsText: String = "FPS: --"
     private var alertBanner: String? = null
     private var lockedTrackId: Int? = null
@@ -87,32 +88,32 @@ class HudOverlayView(context: Context, attrs: AttributeSet? = null) : View(conte
     }
     private val cyanTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#00E5FF")
-        textSize = 30f
+        textSize = 28f
         typeface = Typeface.MONOSPACE
     }
     private val smallTagPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#7CEEFF")
-        textSize = 25f
+        textSize = 24f
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
     private val plateLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#00FF88")
-        textSize = 34f
+        textSize = 33f
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
     private val alertTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FF4D6D")
-        textSize = 34f
+        textSize = 32f
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
     private val ownerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FFD166")
-        textSize = 25f
+        textSize = 24f
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
     private val logTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#C7F9CC")
-        textSize = 25f
+        textSize = 24f
         typeface = Typeface.MONOSPACE
     }
 
@@ -134,9 +135,8 @@ class HudOverlayView(context: Context, attrs: AttributeSet? = null) : View(conte
         postInvalidate()
     }
 
-    fun setLockedTarget(trackId: Int?, plateText: String?) {
-        lockedTrackId = trackId
-        lockedPlateText = plateText
+    fun setJunctionLabel(label: String) {
+        junctionBanner = label
         postInvalidate()
     }
 
@@ -233,7 +233,7 @@ class HudOverlayView(context: Context, attrs: AttributeSet? = null) : View(conte
         if (showRoiBox) {
             val roi = getRoiRect()
             canvas.drawRect(roi, roiPaint)
-            canvas.drawText("ACTIVE SCAN ZONE", roi.left + 12f, roi.top - 10f, smallTagPaint)
+            canvas.drawText("ANPR ZONE // $junctionBanner", roi.left + 12f, roi.top - 10f, smallTagPaint)
         }
 
         canvas.drawRect(0f, 0f, width.toFloat(), 108f, barBgPaint)
@@ -241,7 +241,7 @@ class HudOverlayView(context: Context, attrs: AttributeSet? = null) : View(conte
         val headerTitle = when {
             hasAlert -> "ALERT // $alertBanner"
             lockedTrackId != null || lockedPlateText != null -> "TARGET LOCKED"
-            else -> "ALPR HUD v3.1"
+            else -> "ALPR HUD v3.3"
         }
         canvas.drawText(
             fitText(headerTitle, cyanTextPaint, width - 290f),
@@ -282,7 +282,11 @@ class HudOverlayView(context: Context, attrs: AttributeSet? = null) : View(conte
             val textPaint = if (item.isAlert) alertTextPaint else plateLabelPaint
             drawCorners(canvas, item.box, 26f, paint)
 
-            val line1 = "${item.text} [${item.plateType}]"
+            val line1 = if (item.isAlert && item.alertReason.isNotBlank()) {
+                "${item.text} [${item.alertReason}]"
+            } else {
+                "${item.text} [${item.plateType}]"
+            }
             val distStr = "~${"%.1f".format(item.distanceMeters)}m"
             val spdStr = if (item.speedKmh > 2) " | ~${item.speedKmh} km/h" else ""
             val line2 = "${item.rtoInfo} | $distStr$spdStr"
@@ -315,7 +319,7 @@ class HudOverlayView(context: Context, attrs: AttributeSet? = null) : View(conte
             canvas.drawText(fitText(activeOwnerInfo, ownerTextPaint, maxTextW), 24f, panelTop + 86f, ownerTextPaint)
         }
 
-        canvas.drawText("RECENT LOGS:", 24f, panelTop + 136f, cyanTextPaint)
+        canvas.drawText("ANPR SIGHTINGS:", 24f, panelTop + 136f, cyanTextPaint)
         recentLogs.take(4).forEachIndexed { idx, log ->
             canvas.drawText(fitText(log, logTextPaint, maxTextW), 24f, panelTop + 180f + (idx * 36f), logTextPaint)
         }
